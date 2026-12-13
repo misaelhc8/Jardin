@@ -360,6 +360,7 @@ svg { display: block; }
 .checklist-thumb { width: 48px; height: 48px; border-radius: 10px; overflow: hidden; flex-shrink: 0; background: var(--fill); display: flex; align-items: center; justify-content: center; color: var(--text2); }
 .checklist-thumb img { width: 100%; height: 100%; object-fit: cover; }
 .cam-btn { position: relative; overflow: hidden; }
+.banner-actions { display: flex; gap: 4px; flex-shrink: 0; align-items: center; }
 .cam-btn input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
 
 /* AJUSTES */
@@ -425,6 +426,8 @@ svg { display: block; }
   .modal-actions { justify-content: stretch; }
   .modal-actions .btn { flex: 1; padding: 13px; }
   .mobile-only { display: inline-flex; }
+  .photo-banner:has(.banner-actions) { flex-wrap: wrap; row-gap: 8px; }
+  .banner-actions { width: 100%; justify-content: flex-end; }
 }
 </style>
 </head>
@@ -467,6 +470,7 @@ svg { display: block; }
     <div class="page-head">
       <div class="page-title">Calendario<small>Toca un día para ver detalles o registrar riego</small></div>
     </div>
+    <div id="backup-banner"></div>
     <div id="photo-banner"></div>
     <div class="month-bar">
       <button class="month-btn" onclick="changeMonth(-1)">
@@ -753,7 +757,7 @@ svg { display: block; }
     </div>
     <div class="settings-block">
       <h4><span class="set-ic" style="background:var(--blue)"><svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><path d="M12 15V3"/></svg></span>Respaldo</h4>
-      <p>Guarda un archivo con tus plantas, riegos, lluvias y fotos. Úsalo para pasar tus datos a otro dispositivo o navegador.<span id="set-last-backup"></span></p>
+      <p>Cada 10 días la app te pide hacer un respaldo con un toque. En el iPhone elige <b>«Guardar en Archivos» → iCloud Drive</b> para que quede en la nube. Si borras la app o cambias de celular, lo restauras desde aquí.<span id="set-last-backup"></span></p>
       <div class="row">
         <button class="btn btn-outline btn-sm" onclick="exportBackup()">Descargar respaldo</button>
         <label class="btn btn-outline btn-sm cam-btn">Restaurar respaldo<input type="file" accept="application/json,.json" onchange="importBackup(event)"></label>
@@ -1914,6 +1918,7 @@ function photoStatus(month) {
 }
 
 function renderPhotoBanner() {
+  renderBackupBanner();
   const today = todayStr();
   const month = today.slice(0,7);
   const pd = photoDayOf(parseD(today).getFullYear(), parseD(today).getMonth());
@@ -2060,11 +2065,44 @@ function downloadFile(name, content, type) {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 }
-function exportBackup() {
+/* RESPALDO — cada 10 días la app lo pide; en iPhone se guarda con el menú Compartir (iCloud Drive). */
+const BACKUP_EVERY = 10;
+let _backupSnoozed = false;
+function backupDue() {
+  if (!S.plants.length && !S.groups.length) return false;
+  const last = S.settings.lastBackup;
+  return !last || diffDays(last, todayStr()) >= BACKUP_EVERY;
+}
+function renderBackupBanner() {
+  const el = document.getElementById('backup-banner'); if (!el) return;
+  if (_backupSnoozed || !backupDue()) { el.innerHTML = ''; return; }
+  const last = S.settings.lastBackup;
+  el.innerHTML = `<div class="photo-banner">
+    <span class="photo-banner-icon" style="background:var(--blue)">${ic('down')}</span>
+    <div class="photo-banner-body">
+      <div class="photo-banner-title">Respaldo pendiente</div>
+      <div class="photo-banner-sub">${last ? `Último respaldo hace ${diffDays(last, todayStr())} días` : 'Aún no tienes respaldo'} · guárdalo en iCloud Drive</div>
+    </div>
+    <div class="banner-actions">
+      <button class="btn btn-ghost btn-sm" onclick="_backupSnoozed=true;renderBackupBanner()">Luego</button>
+      <button class="btn btn-primary btn-sm" onclick="exportBackup()">Respaldar</button>
+    </div>
+  </div>`;
+}
+async function exportBackup() {
+  const name = `jardin-respaldo-${todayStr()}.json`;
+  const data = JSON.stringify({ app: 'jardin', version: 1, exported: new Date().toISOString(), ...S, settings: { ...S.settings, lastBackup: todayStr() } });
+  const file = new File([data], name, { type: 'application/json' });
+  let ok = false;
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: 'Respaldo Jardín' }); ok = true; }
+    catch (e) { if (e.name !== 'AbortError') { downloadFile(name, data, 'application/json'); ok = true; } }
+  } else { downloadFile(name, data, 'application/json'); ok = true; }
+  if (!ok) return;
   S.settings.lastBackup = todayStr();
-  const data = JSON.stringify({ app: 'jardin', version: 1, exported: new Date().toISOString(), ...S });
-  downloadFile(`jardin-respaldo-${todayStr()}.json`, data, 'application/json');
-  save(true); refreshSettings();
+  await save(true);
+  showToast('Respaldo listo', 'green');
+  renderBackupBanner(); refreshSettings();
 }
 function importBackup(e) {
   const f = e.target.files[0]; if (!f) return;
@@ -2097,7 +2135,7 @@ function refreshSettings() {
   else if (Notification.permission === 'granted') { btn.style.display='none'; st.textContent = 'Activados. Al abrir la app el día de fotos (o después, si faltan fotos) recibirás un aviso.'; }
   else if (Notification.permission === 'denied') { btn.style.display='none'; st.textContent = 'Los avisos están bloqueados en los permisos del navegador.'; }
   else { btn.style.display=''; }
-  document.getElementById('set-last-backup').textContent = S.settings.lastBackup ? ` Último respaldo: ${S.settings.lastBackup}.` : ' Aún no has hecho un respaldo.';
+  document.getElementById('set-last-backup').textContent = S.settings.lastBackup ? ` Último respaldo: ${fmtShort(S.settings.lastBackup)}; el próximo te lo pide el ${fmtShort(addDays(S.settings.lastBackup, BACKUP_EVERY))}.` : ' Aún no has hecho un respaldo.';
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   document.getElementById('set-install').style.display = standalone ? 'none' : '';
   document.getElementById('install-btn').style.display = _installEvt ? '' : 'none';
