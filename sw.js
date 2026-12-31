@@ -1,5 +1,5 @@
 // Service worker: funciona sin conexión y muestra notificaciones.
-const CACHE = 'jardin-v4';
+const CACHE = 'jardin-v6';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png', './icon-180.png'];
 
 self.addEventListener('install', e => {
