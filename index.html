@@ -465,6 +465,8 @@ button:focus-visible, label:focus-within, a:focus-visible { outline: 3px solid v
 #photos-title { margin-bottom: 16px; }
 .queue { scrollbar-width: none; } .queue::-webkit-scrollbar { display: none; }
 #sec-hoy .photo-banner { padding: 10px 14px; border-radius: 20px; margin-bottom: 14px; }
+.pack-cover { position: fixed; inset: 0; z-index: 900; background: var(--bg); display: grid; place-items: center; text-align: center; padding: 32px; }
+.pack-cover > div { width: min(300px, 100%); } .pack-cover strong { font-size: 22px; letter-spacing: -.02em; } .pack-cover p { color: var(--text2); margin: 6px 0 18px; font-variant-numeric: tabular-nums; }
 .queue-note { font-size: 13px; color: var(--text2); margin-top: 8px; }
 
 @media (min-width: 1120px) {
@@ -877,15 +879,18 @@ function openDB() {
 }
 
 async function save(silent) {
+  _backupFile = null;
   try {
     const db = await openDB();
     const tx = db.transaction(STORE, 'readwrite');
     tx.objectStore(STORE).put({ id: 'state', ...S });
     await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; });
     if (!silent) showToast('Guardado', 'green');
+    return true;
   } catch(e) {
     console.error('Error guardando en IndexedDB:', e);
     showToast('No se pudo guardar', 'red');
+    return false;
   }
 }
 
@@ -899,6 +904,7 @@ async function load() {
       req.onerror   = () => rej(req.error);
     });
     if (record) {
+      _loaded = true;
       S.plants = record.plants || [];
       S.groups = record.groups || [];
       S.rain   = record.rain   || [];
@@ -908,6 +914,103 @@ async function load() {
   } catch(e) {
     console.error('Error cargando de IndexedDB:', e);
   }
+}
+
+/* ═══ FOTOS: original aparte, miniatura en el estado ═══
+   En cada foto, `data` es la miniatura y `full` la clave del original en jardinFotos.
+   Sin `full`, `data` es la foto tal cual (así funcionan también los respaldos anteriores). */
+let _loaded = false, _fdb = null, _backupFile = null;
+const THUMB_SIDE = 640, THUMB_MIN = 120000;
+function fotosTx(mode, fn) {
+  const run = db => new Promise((res, rej) => {
+    const tx = db.transaction('fotos', mode), req = fn(tx.objectStore('fotos'));
+    tx.oncomplete = () => res(req.result);
+    tx.onerror = tx.onabort = () => rej(tx.error || req.error);
+  });
+  if (_fdb) return run(_fdb);
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('jardinFotos', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('fotos');
+    r.onsuccess = () => { _fdb = r.result; _fdb.onclose = () => { _fdb = null; }; res(_fdb); };
+    r.onerror = () => rej(r.error);
+  }).then(run);
+}
+const getFull = id => fotosTx('readonly', st => st.get(id));
+
+function makeThumb(src) {
+  return new Promise(res => {
+    const im = new Image(), t = setTimeout(() => res(null), 20000);
+    im.onerror = () => { clearTimeout(t); res(null); };
+    im.onload = () => {
+      clearTimeout(t);
+      try {
+        const k = Math.min(1, THUMB_SIDE / Math.max(im.naturalWidth, im.naturalHeight));
+        const c = document.createElement('canvas');
+        c.width = Math.round(im.naturalWidth * k); c.height = Math.round(im.naturalHeight * k);
+        const x = c.getContext('2d');
+        x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height);
+        x.drawImage(im, 0, 0, c.width, c.height);
+        const out = c.toDataURL('image/jpeg', .75);
+        c.width = c.height = 0; im.src = '';
+        res(out.startsWith('data:image/jpeg') && out.length > 500 ? out : null);
+      } catch (e) { res(null); }
+    };
+    im.src = src;
+  });
+}
+
+// Todas las fotos (de perfil y de progreso) con una forma común de leerlas y cambiarlas
+function photoRefs(st) {
+  return [...st.plants, ...st.groups].flatMap(e => [
+    ...(e.photo ? [{ o: e, d: 'photo', f: 'photoFull' }] : []),
+    ...(e.photos || []).map(ph => ({ o: ph, d: 'data', f: 'full' }))
+  ]);
+}
+const needsThumb = r => !r.o[r.f] && typeof r.o[r.d] === 'string' && r.o[r.d].length > THUMB_MIN;
+
+let _packing = Promise.resolve();
+function packPhotos(onProgress) {
+  _packing = _packing.then(async () => {
+    const todo = photoRefs(S).filter(needsThumb);
+    // Si la vez pasada la app se cerró a media foto, esa se salta en esta ocasión
+    const stuck = localStorage.getItem('fotoEnProceso');
+    let n = 0, changed = 0;
+    for (const r of todo) {
+      if (onProgress) onProgress(++n, todo.length);
+      const src = r.o[r.d], mark = src.length + ':' + src.slice(-40);
+      if (mark === stuck) { localStorage.removeItem('fotoEnProceso'); continue; }
+      localStorage.setItem('fotoEnProceso', mark);
+      const thumb = await makeThumb(src);
+      if (thumb) {
+        const id = Date.now() + '-' + Math.random().toString(36).slice(2, 9);
+        await fotosTx('readwrite', st => st.put(src, id));
+        // La foto grande solo se cambia por la miniatura si la copia es idéntica
+        if (await getFull(id) !== src) throw new Error('La copia de la foto no coincide');
+        if (r.o[r.d] === src && !r.o[r.f]) { r.o[r.d] = thumb; r.o[r.f] = id; changed++; }
+        if (changed && changed % 5 === 0 && !(await save(true))) throw new Error('No se guardó');
+      }
+      localStorage.removeItem('fotoEnProceso');
+    }
+    if (changed) await save(true);
+    return changed;
+  }).catch(e => { localStorage.removeItem('fotoEnProceso'); console.error('Miniaturas:', e); return 0; });
+  return _packing;
+}
+function packNew() {
+  packPhotos().then(n => {
+    if (!n) return;
+    renderPlants(); renderCalendar(); renderHistorial();
+    if (document.getElementById('modal-photos').classList.contains('open')) renderPhotoSession();
+  });
+}
+// Borra originales que ya nadie usa, con un día de margen
+async function cleanPhotos() {
+  if (!_loaded) return;
+  try {
+    const used = new Set(photoRefs(S).map(r => r.o[r.f]).filter(Boolean));
+    const keys = await fotosTx('readonly', st => st.getAllKeys());
+    for (const k of keys) if (!used.has(k) && parseInt(k) < Date.now() - 86400000) await fotosTx('readwrite', st => st.delete(k));
+  } catch (e) { console.warn('Limpieza de fotos', e); }
 }
 
 /* Toast de confirmación */
@@ -1724,11 +1827,11 @@ function savePlant() {
     : document.getElementById('p-lastwater').value;
   if(editId){
     const p=S.plants.find(x=>x.id===editId);
-    if(p){p.name=name;p.freq=freq;p.ondemand=ondemand;p.lastWater=lastWater;if(pendingPhoto)p.photo=pendingPhoto;}
+    if(p){p.name=name;p.freq=freq;p.ondemand=ondemand;p.lastWater=lastWater;if(pendingPhoto&&pendingPhoto!==p.photo){p.photo=pendingPhoto;delete p.photoFull;}}
   } else {
     S.plants.push({id:Date.now().toString(),name,freq,ondemand,lastWater,photo:pendingPhoto||null,photos:[]});
   }
-  save(); closeModal('modal-add'); renderPlants(); renderCalendar();
+  save(); closeModal('modal-add'); renderPlants(); renderCalendar(); packNew();
 }
 
 function deletePlant(id) {
@@ -1796,7 +1899,7 @@ function saveGroup() {
     if(g){
       g.name=name; g.memberIds=memberIds; g.ondemand=ondemand;
       if(!ondemand){g.freq=freq; g.lastWater=lastWater;}
-      if(pendingGroupPhoto) g.photo=pendingGroupPhoto;
+      if(pendingGroupPhoto && pendingGroupPhoto!==g.photo) { g.photo=pendingGroupPhoto; delete g.photoFull; }
     }
   } else {
     S.groups.push({
@@ -1806,7 +1909,7 @@ function saveGroup() {
       lastWater: ondemand?null:lastWater, photos:[]
     });
   }
-  save(); closeModal('modal-group'); renderPlants(); renderCalendar();
+  save(); closeModal('modal-group'); renderPlants(); renderCalendar(); packNew();
 }
 
 function deleteGroup(id) {
@@ -1905,12 +2008,16 @@ function openLightbox(pid, idx, isGroup) {
   const entity = isGroup ? S.groups.find(x=>x.id===pid) : S.plants.find(x=>x.id===pid);
   if(!entity) return;
   lbPid=pid; lbIsGroup=isGroup; lbPhotos=entity.photos||[]; lbIdx=idx;
-  lbRender();
   document.getElementById('lightbox').classList.add('open');
+  lbRender();
 }
 function lbRender() {
   const ph=lbPhotos[lbIdx];
-  document.getElementById('lightbox-img').src=ph.data;
+  const img=document.getElementById('lightbox-img');
+  img.src=ph.data;
+  if (ph.full) getFull(ph.full).then(d => {
+    if (d && lbPhotos[lbIdx]===ph && document.getElementById('lightbox').classList.contains('open')) img.src=d;
+  }).catch(() => {});
   document.getElementById('lightbox-info').textContent=fmtLong(ph.date);
   document.getElementById('lightbox-counter').textContent=`${lbIdx+1} / ${lbPhotos.length}`;
   document.getElementById('lb-prev').disabled=lbIdx===0;
@@ -1918,7 +2025,7 @@ function lbRender() {
 }
 function lbNav(dir) { lbIdx=Math.max(0,Math.min(lbPhotos.length-1,lbIdx+dir)); lbRender(); }
 function closeLightbox(e){if(e.target===document.getElementById('lightbox'))closeLightboxDirect();}
-function closeLightboxDirect(){document.getElementById('lightbox').classList.remove('open');}
+function closeLightboxDirect(){document.getElementById('lightbox').classList.remove('open');document.getElementById('lightbox-img').removeAttribute('src');}
 document.addEventListener('keydown',e=>{
   const lb=document.getElementById('lightbox');
   if(!lb.classList.contains('open'))return;
@@ -1963,6 +2070,7 @@ function addHistPhoto(e) {
     renderPlants(); renderHoy();
     renderPhotoBanner();
     if (document.getElementById('modal-photos').classList.contains('open')) renderPhotoSession();
+    packNew();
   };
   r.readAsDataURL(f); e.target.value='';
 }
@@ -2160,19 +2268,43 @@ function renderBackupBanner() {
     </div>
   </div>`;
 }
+// Arma el respaldo con las fotos originales, en el mismo formato de siempre
+async function buildBackup() {
+  await _packing;
+  const copy = JSON.parse(JSON.stringify({ app: 'jardin', version: 1, exported: new Date().toISOString(), ...S, settings: { ...S.settings, lastBackup: todayStr() } }));
+  let missing = 0;
+  const thumbs = {};
+  photoRefs(copy).forEach(r => { const id = r.o[r.f]; if (id) { thumbs[id] = r.o[r.d]; r.o[r.d] = `@@foto:${id}@@`; delete r.o[r.f]; } });
+  const parts = JSON.stringify(copy).split(/@@foto:(\d+-[a-z0-9]+)@@/);
+  for (let i = 1; i < parts.length; i += 2) {
+    const id = parts[i], d = await getFull(id);
+    if (!d) missing++;
+    parts[i] = new Blob([d || thumbs[id] || '']);
+  }
+  const file = new File(parts, `jardin-respaldo-${todayStr()}.json`, { type: 'application/json' });
+  return { file, missing };
+}
 async function exportBackup() {
-  const name = `jardin-respaldo-${todayStr()}.json`;
-  const data = JSON.stringify({ app: 'jardin', version: 1, exported: new Date().toISOString(), ...S, settings: { ...S.settings, lastBackup: todayStr() } });
-  const file = new File([data], name, { type: 'application/json' });
-  let ok = false;
+  let b = _backupFile;
+  if (!b) {
+    showToast('Preparando respaldo…', 'green');
+    try { b = await buildBackup(); }
+    catch (e) { console.error(e); showToast('No se pudo preparar el respaldo', 'red'); return; }
+  }
+  const { file, missing } = b;
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file], title: 'Respaldo Jardín' }); ok = true; }
-    catch (e) { if (e.name !== 'AbortError') { downloadFile(name, data, 'application/json'); ok = true; } }
-  } else { downloadFile(name, data, 'application/json'); ok = true; }
-  if (!ok) return;
+    try { await navigator.share({ files: [file], title: 'Respaldo Jardín' }); }
+    catch (e) {
+      if (e.name === 'AbortError') { _backupFile = b; return; }
+      // El teléfono exige un toque reciente: el archivo ya está listo para el siguiente
+      if (e.name === 'NotAllowedError' && !_backupFile) { _backupFile = b; alert('Tu respaldo está listo. Toca otra vez el botón para guardarlo.'); return; }
+      downloadFile(file.name, file, 'application/json');
+    }
+  } else downloadFile(file.name, file, 'application/json');
   S.settings.lastBackup = todayStr();
   await save(true);
-  showToast('Respaldo listo', 'green');
+  if (missing) alert(`El respaldo se guardó, pero ${missing} foto(s) van en tamaño reducido porque no se encontró la original.`);
+  else showToast('Respaldo listo', 'green');
   renderBackupBanner(); refreshSettings();
 }
 function importBackup(e) {
@@ -2184,9 +2316,14 @@ function importBackup(e) {
       if (!Array.isArray(d.plants)) throw new Error('formato');
       const n = d.plants.length;
       if (!confirm(`Esto reemplaza tus datos actuales con el respaldo (${n} planta${n!==1?'s':''}, ${(d.log||[]).length} riegos). ¿Continuar?`)) return;
+      photoRefs({ plants: d.plants, groups: d.groups || [] }).forEach(r => delete r.o[r.f]);
       S.plants = d.plants; S.groups = d.groups || []; S.rain = d.rain || []; S.log = d.log || [];
       S.settings = Object.assign({ photoTime:'10:00', notified:[], lastBackup:null }, d.settings || {});
-      save(); closeModal('modal-settings'); renderCalendar(); renderPlants(); renderHistorial();
+      closeModal('modal-settings');
+      save().then(async ok => {
+        if (ok) await packWithCover();
+        renderCalendar(); renderPlants(); renderHistorial();
+      });
     } catch (err) { showToast('Archivo de respaldo no válido', 'red'); }
   };
   r.readAsText(f); e.target.value = '';
@@ -2217,12 +2354,27 @@ function openSettings() { refreshSettings(); document.getElementById('modal-sett
 function closeModal(id){document.getElementById(id)?.classList.remove('open');}
 document.querySelectorAll('.overlay').forEach(o=>o.addEventListener('click',e=>{if(e.target===o)o.classList.remove('open');}));
 
+// Pantalla de avance mientras se preparan muchas fotos
+async function packWithCover() {
+  if (!photoRefs(S).some(needsThumb)) return;
+  const el = document.createElement('div');
+  el.className = 'pack-cover'; el.setAttribute('role', 'status');
+  el.innerHTML = '<div><strong>Preparando tus fotos</strong><p>Solo pasa una vez. No cierres la app.</p><div class="progress"><span style="width:0"></span></div><p class="pack-n"></p></div>';
+  document.body.appendChild(el);
+  await packPhotos((n, total) => {
+    el.querySelector('span').style.width = (n / total * 100) + '%';
+    el.querySelector('.pack-n').textContent = `${n} de ${total}`;
+  });
+  el.remove();
+}
+
 /* INIT */
 (async function init(){
   // Show loading state while DB opens
   document.getElementById('cal-grid').innerHTML =
     '<div style="grid-column:1/-1;padding:40px;text-align:center;color:var(--text2);font-size:14px">Cargando jardín…</div>';
   await load();
+  await packWithCover();
   const n=new Date(); vy=n.getFullYear(); vm=n.getMonth();
   renderCalendar(); renderPlants();
   if (location.hash === '#fotos') { switchTab('historial'); openPhotoChecklist(); }
@@ -2233,6 +2385,7 @@ document.querySelectorAll('.overlay').forEach(o=>o.addEventListener('click',e=>{
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW no registrado', e));
   }
+  cleanPhotos();
   // Pide al sistema que no borre los datos (plantas y fotos) para liberar espacio.
   if (navigator.storage && navigator.storage.persist) {
     navigator.storage.persist().catch(() => {});
